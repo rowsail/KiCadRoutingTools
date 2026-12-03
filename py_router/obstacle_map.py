@@ -252,6 +252,28 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
         _own_pad_nets = graphic_own_pad_nets(pcb_data)
     _own_pad_rows: Dict[int, list] = {}
     _own_pad_via_rows: Dict[int, list] = {}
+    # A DECLARED net tie's own copper keeps a via keep-out even where the
+    # own-pad lift frees it for the tied nets: KiCad exempts the tie's pads
+    # from the tie copper, not a via. A via of a tied net dropped on the bar
+    # is graded as a hole-clearance violation against the net-less polygon
+    # (measured: NT1, a 4 x 2 mm bar between H+ and /B+/4, got a /B+/4 via at
+    # 0.0 mm). The kept radius is the HOLE rule (drill/2 + hole clearance),
+    # not the full via-to-copper one, so a tie pad that needs a via beside
+    # it (cparti_fpga's 0.8 mm bars, the reason the via lift exists) can
+    # still have one off the bar.
+    _tie_refs = set()
+    _tie_hole_r = 0.0
+    if _own_pad_nets:
+        _tie_refs = {_r for _r, _fp in (getattr(pcb_data, 'footprints', None) or {}).items()
+                     if getattr(_fp, 'net_tie_groups', None)}
+        if _tie_refs:
+            _rl = getattr(config, 'rules', None)
+            _hc = ((_rl.board_min.get('min_hole_clearance')
+                    if _rl is not None and getattr(_rl, 'board_min', None) else None)
+                   or config.clearance)
+            _drills = [config.via_drill] + [float(_v[1]) for _v in
+                                            (getattr(config, 'net_via_sizes', None) or {}).values()]
+            _tie_hole_r = max(_drills) / 2 + _hc
     _n_segs = len(pcb_data.segments)
     for _seg_i, seg in enumerate(pcb_data.segments):
         if (_seg_i & 511) == 0:
@@ -336,6 +358,13 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
                 # lifting only the cells did not free the tie pads.
                 for _ln in _lift_nets:
                     _own_pad_via_rows.setdefault(_ln, []).append(vias_arr)
+                if _tie_refs and getattr(seg, 'owner_ref', '') in _tie_refs:
+                    _hole_arr = segment_blocked_spans(
+                        seg.start_x, seg.start_y, seg.end_x, seg.end_y,
+                        _tie_hole_r + seg_width / 2 + extra_clearance,
+                        coord.grid_step)
+                    if len(_hole_arr):
+                        _seg_via_batch.append(_hole_arr)
 
     # Flush the accumulated segment stamps: one Rust call per layer for the
     # track keep-outs, one for the via keep-outs.

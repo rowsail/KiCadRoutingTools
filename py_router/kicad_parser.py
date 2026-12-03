@@ -356,6 +356,10 @@ class Segment:
     # KiCad does ("Polygon of U2 on F.Cu") instead of the anonymous `net_0`,
     # and what scopes the own-pad obstacle lift to the owning part.
     owner_ref: str = ""
+    # Interior scan-line of a FILLED copper graphic (see _fill_scanlines):
+    # obstacle/DRC copper like the outline, but not an outline EDGE -- counts,
+    # shape reports and the net-tagged-graphics warning skip it.
+    fill_chord: bool = False
 
 
 @dataclass
@@ -1449,6 +1453,52 @@ def extract_stackup(content: str) -> List[StackupLayer]:
             ))
 
     return stackup
+
+
+def _is_filled(blk: str) -> bool:
+    """True for a filled graphic shape: ``(fill yes)`` (KiCad 7+) or
+    ``(fill solid)`` (KiCad 6)."""
+    return bool(re.search(r'\(fill\s+(?:yes|solid)\b', blk))
+
+
+def _fill_scanlines(pts, ew: float):
+    """Horizontal ``(a, b)`` chords, at most ``ew`` apart, across the INSIDE
+    of a closed polygon.
+
+    A filled copper graphic is modelled as its outline stroked at ``ew``; on
+    its own that leaves the middle of any shape wider than ``ew`` empty, so a
+    track or via could be placed straight onto the copper. Measured on a net
+    tie (a filled 4 x 2 mm bar joining two 2 mm pads): the router put a via in
+    the bar, which KiCad grades as a hole-clearance short. Chords ``ew`` apart,
+    stroked at ``ew``, together with the outline cover every interior point:
+    a point between two chords is within ``ew/2`` of one of them, or the
+    boundary lies between it and that chord and the outline covers it.
+    Even-odd pairing of the crossings, so a self-touching outline still
+    yields its filled spans. Empty when the outline alone already covers the
+    shape (height <= ew)."""
+    if ew <= 0 or len(pts) < 3:
+        return []
+    ys = [p[1] for p in pts]
+    y0, y1 = min(ys), max(ys)
+    if y1 - y0 <= ew:
+        return []
+    n = int(math.ceil((y1 - y0) / ew))
+    step = (y1 - y0) / n
+    ring = list(pts) + [pts[0]]
+    out = []
+    for k in range(1, n):
+        y = y0 + k * step
+        xs = []
+        for (ax, ay), (bx, by) in zip(ring, ring[1:]):
+            if ay == by:
+                continue
+            if min(ay, by) <= y < max(ay, by):
+                xs.append(ax + (y - ay) * (bx - ax) / (by - ay))
+        xs.sort()
+        for xa, xb in zip(xs[0::2], xs[1::2]):
+            if xb - xa > 1e-9:
+                out.append(((round(xa, 6), round(y, 6)), (round(xb, 6), round(y, 6))))
+    return out
 
 
 def _arc_to_segments(start: Tuple[float, float], mid: Tuple[float, float],
@@ -4059,7 +4109,8 @@ def warn_net_tagged_graphics(segments, name_to_id=None) -> int:
     split with 0 DRC violations). Returns the number of net-tagged graphic
     segments found. Called by BOTH parse paths (file text and pcbnew build)."""
     tagged = [s for s in segments
-              if getattr(s, 'graphic', False) and getattr(s, 'net_id', 0)]
+              if getattr(s, 'graphic', False) and getattr(s, 'net_id', 0)
+              and not getattr(s, 'fill_chord', False)]
     if not tagged:
         return 0
     id_to_name = {v: k for k, v in (name_to_id or {}).items()}
@@ -4203,7 +4254,7 @@ def extract_segments(content: str, name_to_id: Dict[str, int] = None) -> List[Se
     # before-layer ordering, or extra stroke fields -- a silent miss in a
     # "never miss real copper" pass. Lines/arcs need a real stroke (width>0);
     # filled poly/rect/circle default the outline to the fab track width.
-    def _emit_outline(pts, w, layer, nid, uuid, closed=True):
+    def _emit_outline(pts, w, layer, nid, uuid, closed=True, filled=False):
         if len(pts) < 2:
             return
         ew = w if w > 0 else defaults.TRACK_WIDTH
@@ -4220,6 +4271,13 @@ def extract_segments(content: str, name_to_id: Dict[str, int] = None) -> List[Se
             segments.append(Segment(
                 start_x=a[0], start_y=a[1], end_x=b[0], end_y=b[1],
                 width=ew, layer=layer, net_id=nid, uuid=uuid, graphic=True))
+        if closed and filled:
+            # the inside of a filled shape is copper too (see _fill_scanlines)
+            for a, b in _fill_scanlines(pts, ew):
+                segments.append(Segment(
+                    start_x=a[0], start_y=a[1], end_x=b[0], end_y=b[1],
+                    width=ew, layer=layer, net_id=nid, uuid=uuid, graphic=True,
+                    fill_chord=True))
 
     def _blk_fields(blk):
         # BOTH layer tokens (#659 follow-up). KiCad writes the singular
@@ -4302,19 +4360,19 @@ def extract_segments(content: str, name_to_id: Dict[str, int] = None) -> List[Se
                 elif tag == 'gr_poly':
                     pts = [(float(x), float(y)) for x, y in
                            re.findall(r'\(xy\s+([-\d.]+)\s+([-\d.]+)\)', blk)]
-                    _emit_outline(pts, w, layer, nid, uuid)
+                    _emit_outline(pts, w, layer, nid, uuid, filled=_is_filled(blk))
                 elif tag == 'gr_rect':
                     a, b = _xy(blk, 'start'), _xy(blk, 'end')
                     if a and b:
                         _emit_outline([(a[0], a[1]), (b[0], a[1]),
-                                       (b[0], b[1]), (a[0], b[1])], w, layer, nid, uuid)
+                                       (b[0], b[1]), (a[0], b[1])], w, layer, nid, uuid, filled=_is_filled(blk))
                 elif tag == 'gr_circle':
                     c, e = _xy(blk, 'center'), _xy(blk, 'end')
                     if c and e:
                         r = math.hypot(e[0] - c[0], e[1] - c[1])
                         _emit_outline([(c[0] + r * math.cos(k * math.pi / 8),
                                         c[1] + r * math.sin(k * math.pi / 8))
-                                       for k in range(16)], w, layer, nid, uuid)
+                                       for k in range(16)], w, layer, nid, uuid, filled=_is_filled(blk))
 
     # #908: the same model for copper drawn INSIDE a footprint -- the drawn tab
     # of a SOT89/DPAK, a PCB antenna, a solder-jumper bridge. The scan above
@@ -4395,7 +4453,7 @@ def extract_segments(content: str, name_to_id: Dict[str, int] = None) -> List[Se
                         pts = [_g(float(x), float(y)) for x, y in
                                re.findall(r'\(xy\s+([-\d.]+)\s+([-\d.]+)\)',
                                           blk)]
-                        _emit_outline(pts, w, layer, nid, uuid)
+                        _emit_outline(pts, w, layer, nid, uuid, filled=_is_filled(blk))
                     elif tag == 'fp_rect':
                         a, b = _xy(blk, 'start'), _xy(blk, 'end')
                         if a and b:
@@ -4403,7 +4461,7 @@ def extract_segments(content: str, name_to_id: Dict[str, int] = None) -> List[Se
                             # rect tilts, so start/end alone do not bound it
                             _emit_outline([_g(a[0], a[1]), _g(b[0], a[1]),
                                            _g(b[0], b[1]), _g(a[0], b[1])],
-                                          w, layer, nid, uuid)
+                                          w, layer, nid, uuid, filled=_is_filled(blk))
                     elif tag == 'fp_circle':
                         c, e = _xy(blk, 'center'), _xy(blk, 'end')
                         if c and e:
@@ -4411,7 +4469,7 @@ def extract_segments(content: str, name_to_id: Dict[str, int] = None) -> List[Se
                             _emit_outline(
                                 [_g(c[0] + r * math.cos(k * math.pi / 8),
                                     c[1] + r * math.sin(k * math.pi / 8))
-                                 for k in range(16)], w, layer, nid, uuid)
+                                 for k in range(16)], w, layer, nid, uuid, filled=_is_filled(blk))
             # Tag afterwards rather than threading an owner through
             # `_emit_outline`, whose signature the board-level pass shares.
             for _s in segments[_mark_from:]:
@@ -5857,6 +5915,15 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
             _RECT = getattr(_pcbnew_g, 'SHAPE_T_RECT', -11)
             _CIRC = getattr(_pcbnew_g, 'SHAPE_T_CIRCLE', -12)
 
+            # solid fill only, matching _is_filled on the text path
+            _filled = False
+            try:
+                _filled = bool(_d.IsSolidFill())
+            except Exception:
+                try:
+                    _filled = bool(_d.IsFilled())
+                except Exception:
+                    pass
             for _ln in _lns:
                 def _emit_outline_b(pts, ew):
                     seq = list(pts) + [pts[0]]
@@ -5867,6 +5934,12 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                             start_x=_a[0], start_y=_a[1], end_x=_b[0], end_y=_b[1],
                             width=ew, layer=_ln, net_id=_nid, graphic=True,
                             owner_ref=_owner))
+                    if _filled:
+                        for _a, _b in _fill_scanlines(list(pts), ew):
+                            segments.append(Segment(
+                                start_x=_a[0], start_y=_a[1], end_x=_b[0], end_y=_b[1],
+                                width=ew, layer=_ln, net_id=_nid, graphic=True,
+                                owner_ref=_owner, fill_chord=True))
 
                 if _shape == getattr(_pcbnew_g, 'SHAPE_T_SEGMENT', 0):
                     if _w <= 0:

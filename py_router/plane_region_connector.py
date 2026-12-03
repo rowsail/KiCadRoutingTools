@@ -3662,6 +3662,31 @@ def build_base_obstacles(
                 via_rect_cells = filter_cells_in_pad_rect(via_rect_cells, coord.grid_step, pad, via_expansion_mm)
                 obstacles.add_blocked_vias_batch(via_rect_cells)
 
+    # Same-net pad via keep-out (#581 parity): the plane nets' own SMD pads are
+    # anchors above (never blocked), so a connector via could land IN the pad
+    # it is joining -- a "via in pad" that a board rule (A.Type=='Via' &&
+    # B.Type=='Pad') flags and that wicks solder. Honour the run's
+    # same_net_pad_clearance (<=0 = disabled, the historical behaviour).
+    _snpc = getattr(config, 'same_net_pad_clearance', -1.0)
+    if _snpc is not None and _snpc > 0:
+        for pad_net_id in exclude_net_ids:
+            for pad in pcb_data.pads_by_net.get(pad_net_id, []):
+                if pad.drill > 0:
+                    continue          # a plated barrel is a legal via reuse
+                _vx = config.via_size / 2 + _snpc
+                hw, hh = pad_rect_halfspan(pad, _vx)
+                gx0, _ = coord.to_grid(pad.global_x - hw, 0)
+                gx1, _ = coord.to_grid(pad.global_x + hw, 0)
+                _, gy0 = coord.to_grid(0, pad.global_y - hh)
+                _, gy1 = coord.to_grid(0, pad.global_y + hh)
+                xr = np.arange(gx0, gx1 + 1, dtype=np.int32)
+                yr = np.arange(gy0, gy1 + 1, dtype=np.int32)
+                if xr.size and yr.size:
+                    gxg, gyg = np.meshgrid(xr, yr)
+                    cells = np.column_stack([gxg.ravel(), gyg.ravel()])
+                    cells = filter_cells_in_pad_rect(cells, coord.grid_step, pad, _vx)
+                    obstacles.add_blocked_vias_batch(cells)
+
     # Track keep-out around NPTH (no-copper) drills on every layer at exactly
     # the NPTH-to-track fab floor (issues #268/#233). No cushion: the floor is
     # the hard fab requirement and cell centers at >= the radius stay free, so

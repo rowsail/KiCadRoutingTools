@@ -3341,6 +3341,11 @@ def _route_main_connection(router, obstacles, config, sources, targets, track_ma
     if result[0] is not None or not (power_wide or imp_wide) or not config.power_tap_neckdown:
         return result + (False, None)
     neck_floor = layer_w if power_wide else config.track_width
+    # The net's own width rule binds the neck too (see _neck_width_for_net).
+    _rule_neck = max(config.track_floor(net_id, _l, neck_floor) for _l in config.layers)
+    if _rule_neck >= net_w - 1e-9:
+        return result + (False, None)     # no narrower width is legal
+    neck_floor = _rule_neck
 
     if _edge_span_mm(sources, targets, config.grid_step) <= SHORT_POWER_EDGE_MM:
         # Short edge: step the width down, widest-that-fits wins; segments use it.
@@ -3364,8 +3369,10 @@ def _route_main_connection(router, obstacles, config, sources, targets, track_ma
     # on impedance runs, 0 on plain runs); an impedance net necks to the
     # NOMINAL width (its margins vs the stamps' reserve, usually all-zero).
     print(f"{print_prefix}{YELLOW}Wide route blocked - retrying at default track width (neck-down){RESET}")
-    retry_margins = (config.base_track_margins() if power_wide
-                     else config.track_margins_for_width(config.track_width))
+    if power_wide and neck_floor <= layer_w + 1e-9:
+        retry_margins = config.base_track_margins()
+    else:
+        retry_margins = config.track_margins_for_width(neck_floor)
     retry = _route_connection_at_margin(
         router, obstacles, config, sources, targets, retry_margins,
         pcb_data, net_id, print_prefix, direction_labels, single_direction, waypoints)
@@ -5751,11 +5758,17 @@ def _neck_width_for_net(config: GridRouteConfig, net_id: int, layer: str) -> flo
     """The width a neck-down narrows to on `layer` for this net: a POWER net
     (configured wider than the layer routing width) necks to the LAYER width,
     exactly as always; an IMPEDANCE-width net (layer width above nominal,
-    KICAD_IMPEDANCE_NECKDOWN allow, #465) necks to the NOMINAL track width."""
+    KICAD_IMPEDANCE_NECKDOWN allow, #465) necks to the NOMINAL track width.
+    Either way never below the net's own width RULE (a .kicad_dru
+    track_width min, the Board Setup minimum): KiCad grades the neck against
+    it, so a 2.5 mm heater rail with a 1.5 mm minimum necks to 1.5 mm, not to
+    the 0.508 mm Default width (measured: 57 of 66 heater segments at 0.508)."""
     lw = config.get_track_width(layer)
     if config.get_net_track_width(net_id, layer) > lw + 1e-9:
-        return lw
-    return min(lw, config.track_width)
+        w = lw
+    else:
+        w = min(lw, config.track_width)
+    return config.track_floor(net_id, layer, w)
 
 
 def _neck_pass(segments, config: GridRouteConfig, obstacles, coord: GridCoord,
