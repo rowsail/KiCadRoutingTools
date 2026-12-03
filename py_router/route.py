@@ -557,12 +557,31 @@ def _clearance_tier_plan(args: dict):
         c = by_name.get(n)
         c = base if c is None else max(base, float(c))
         return min(c, ceil_) if ceil_ is not None else c
-    groups: Dict[float, List[str]] = {}
+    # With .kicad_dru rules conditioned on net class, each batch_route call
+    # derives its obstacle map from the rules against its own routed set
+    # (design_rules.rule_pair_clearance_map), and a routed net's own value is
+    # its worst requirement against the OTHER routed nets -- so a tier mixing
+    # an MV net with Default nets would hold every Default net at the MV-to-pad
+    # value. Split such tiers by class as well, so each tier is one class.
+    cls_of = None
+    try:
+        dru = os.path.splitext(inp)[0] + '.kicad_dru'
+        if os.path.isfile(dru) and 'netclass' in open(dru, encoding='utf-8').read().lower():
+            from design_rules import DesignRules, has_pair_clearance_rules
+            _pcb = parse_kicad_pcb(inp)
+            _dr = DesignRules.from_project(_pcb, inp)
+            if has_pair_clearance_rules(_dr):
+                _ids = {n.name: i for i, n in _pcb.nets.items()}
+                cls_of = lambda n: _dr.effective_class(_ids.get(n, 0))   # noqa: E731
+    except Exception as _e:                                    # noqa: BLE001
+        print(f"  (class split of clearance tiers skipped: {_e})")
+        cls_of = None
+    groups: Dict[tuple, List[str]] = {}
     for n in names:
-        groups.setdefault(round(_cls(n), 4), []).append(n)
+        groups.setdefault((round(_cls(n), 4), cls_of(n) if cls_of else ''), []).append(n)
     if len(groups) < 2:
         return None
-    return [(c, groups[c]) for c in sorted(groups, reverse=True)]
+    return [(k[0], groups[k]) for k in sorted(groups, key=lambda k: (-k[0], k[1]))]
 
 
 def _route_clearance_tiers(plan, a: dict):
@@ -2210,6 +2229,36 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # on seg-vs-seg stamps; effective map over THIS call's routed set).
     install_track_clearances(config, track_clearances, input_file, pcb_data,
                              routed_net_ids=base_map_exclusions)
+    # .kicad_dru clearance rules conditioned on net class / item type (an HV
+    # class with "any pad 2.0 mm, masked copper 1.0 mm, HV to MV 0.8 mm"):
+    # the netclass map above cannot express a class PAIR or a pad-vs-track
+    # rule, so with rules like that installed, re-derive the per-net map
+    # from the full resolver against THIS call's routed set (each net priced
+    # at its worst requirement against any routed net -- exact per net pair,
+    # conservative across item types). config.rules comes from
+    # install_layer_clearances just above. Sub-runs (reconciliation, rescue)
+    # inherit the derived map; it is a superset requirement for any subset.
+    try:
+        from design_rules import rule_pair_clearance_map, alias_project_source
+        # the finalize / reconciliation engines below re-read the rules from
+        # the OUTPUT board before its project files are written
+        if output_file and input_file and os.path.abspath(output_file) != os.path.abspath(input_file):
+            alias_project_source(output_file, input_file)
+        _pair_nc = rule_pair_clearance_map(
+            getattr(config, 'rules', None), pcb_data, base_map_exclusions,
+            base_map=net_clearances, layers=config.layers,
+            ceiling=clearance_ceiling)
+    except Exception as _pce:                                  # noqa: BLE001
+        print(f"Warning: rule pair clearances not derived ({_pce}); "
+              f"routing at the netclass map.")
+        _pair_nc = None
+    if _pair_nc is not None:
+        _vals = sorted({round(v, 4) for n, v in _pair_nc.items()})
+        print(f"Design-rule pair clearances for {len(_pair_nc)} net(s) against "
+              f"{len(base_map_exclusions)} routed net(s) (mm: {_vals}).")
+        net_clearances = _pair_nc
+        _reconcile_kwargs['net_clearances'] = _pair_nc
+        config.set_net_clearances(net_clearances, base_map_exclusions)
     # #568: arming is run-scoped and the flag is module-global, so reset it
     # per call -- otherwise one unfrozen-base run would disarm rung-1 legality
     # for every later run in the same process (the GUI's whole session).
@@ -5356,6 +5405,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     board_edge_clearance=_oedge)
                 from kicad_dru import install_layer_clearances
                 install_layer_clearances(_ocfg, None, input_file, None)
+                # #581 parity: finalize weld vias stay off same-net SMD pads too
+                _ocfg.same_net_pad_clearance = getattr(config, 'same_net_pad_clearance', -1.0)
                 # #527 follow-up: the oracle's own per-round / per-link
                 # callbacks were already there, but THIS call site never
                 # passed one -- so the whole leg ran behind the cleanup

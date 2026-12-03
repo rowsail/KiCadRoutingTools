@@ -52,7 +52,8 @@ def check(cond, label):
 
 def graphics(content):
     return [s for s in extract_segments(content, NAME_TO_ID)
-            if getattr(s, 'graphic', False)]
+            if getattr(s, 'graphic', False)
+            and not getattr(s, 'fill_chord', False)]
 
 
 def test_plural_circle_parsed():

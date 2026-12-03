@@ -1553,6 +1553,44 @@ def _via_drill_radius(via, fallback: float) -> float:
     return d / 2.0
 
 
+
+def _install_oracle_net_clearances(config, pcb_data, net_names, project_board):
+    """Price foreign copper for the oracle's link router the way the main
+    router does: each net at its netclass clearance, raised by any .kicad_dru
+    rule on net-class PAIRS / item TYPES against the nets being reconnected
+    (design_rules.rule_pair_clearance_map). Without this the oracle routed
+    plane welds at the flat run clearance -- 0.34 mm from a 1.0 mm HV rail,
+    0.9 mm from a 2.0 mm "exposed pad" band. Returns a NEW config; on any
+    failure the config is returned unchanged (historical behaviour)."""
+    from dataclasses import replace as _replace
+    try:
+        from list_nets import net_clearance_map_by_id
+        from design_rules import DesignRules, rule_pair_clearance_map
+        ids = [nid for nid, n in pcb_data.nets.items() if n.name in set(net_names or [])]
+        if not ids:
+            return config
+        try:
+            base = net_clearance_map_by_id(
+                project_board, {nid: n.name for nid, n in pcb_data.nets.items()}) or {}
+        except Exception:                                      # noqa: BLE001
+            base = {}
+        # built against THIS board's nets (the caller's config.rules may have
+        # been installed with no pcb_data, so it cannot resolve memberships)
+        rules = DesignRules.from_project(
+            pcb_data, project_board,
+            copper_layers=list(pcb_data.board_info.copper_layers))
+        pair = rule_pair_clearance_map(rules, pcb_data, ids, base_map=base,
+                                       layers=list(pcb_data.board_info.copper_layers))
+        nc = pair if pair is not None else base
+        if not nc:
+            return config
+        cfg = _replace(config, rules=rules)
+        cfg.set_net_clearances(nc, ids)
+        return cfg
+    except Exception as e:                                     # noqa: BLE001
+        print(f"  (oracle: per-net clearances not installed: {e})")
+        return config
+
 def oracle_reconnect(board_file: str, net_names, config,
                      track_via_clearance: float,
                      hole_to_hole_clearance: float,
@@ -1833,6 +1871,8 @@ def oracle_reconnect(board_file: str, net_names, config,
         name_to_id = {net.name: nid for nid, net in pcb_data.nets.items()}
         routing_layers = pcb_data.board_info.copper_layers
         layer_map = {name: i for i, name in enumerate(routing_layers)}
+        config = _install_oracle_net_clearances(
+            config, pcb_data, net_names, project_from or board_file)
 
         # EXACT-FILL cache (one pcbnew refill per round, fetched lazily only
         # when some link exhausts the approximate tiers below): KiCad's own

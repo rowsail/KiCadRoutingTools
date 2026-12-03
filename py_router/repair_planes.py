@@ -990,6 +990,30 @@ def repair_planes(
                           for nid, c in net_clearances.items()}
     if net_clearances:
         config.net_clearances = dict(net_clearances)
+    # .kicad_dru clearance rules on net-class PAIRS / item TYPES (see
+    # design_rules.rule_pair_clearance_map): the class map above prices an HV
+    # net at its own class value, so a GND tap via landed 0.34 mm from an HV
+    # track whose rule is 1.0 mm, and taps sat inside "any pad" bands. Price
+    # every foreign net at its worst requirement against the plane nets
+    # being repaired, the same derivation batch_route applies to its routed
+    # set; the reconnect sub-runs re-derive for their own nets.
+    try:
+        from design_rules import rule_pair_clearance_map
+        _plane_ids = [nid for nid, n in pcb_data.nets.items() if n.name in set(net_names or [])]
+        _pair_nc = rule_pair_clearance_map(
+            getattr(config, 'rules', None), pcb_data, _plane_ids,
+            base_map=net_clearances, layers=routing_layers,
+            ceiling=(clearance_ceiling if clamp_netclasses else None))
+    except Exception as _pce:                                  # noqa: BLE001
+        print(f"Warning: rule pair clearances not derived ({_pce}); "
+              f"repairing at the netclass map.")
+        _pair_nc = None
+    if _pair_nc is not None:
+        print(f"Design-rule pair clearances for {len(_pair_nc)} net(s) against "
+              f"plane net(s) {', '.join(net_names or [])} "
+              f"(mm: {sorted({round(v, 4) for v in _pair_nc.values()})}).")
+        net_clearances = _pair_nc
+        config.set_net_clearances(net_clearances, _plane_ids)
     # Publish the SAME map to the fill model (#483 item 5): KiCad refills a
     # zone at max(zone clearance, pairwise netclass), so on honor-classes
     # chains a looser foreign class carves copper the model would otherwise
@@ -3655,6 +3679,16 @@ Examples:
             board_edge_clearance=_oracle_edge)
         from kicad_dru import install_layer_clearances
         install_layer_clearances(_ocfg, None, args.input_file, None)  # #498
+        # #581 parity: the oracle's weld vias stay off same-net SMD pads too
+        # (explicit flag wins, else the persisted project record).
+        if args.same_net_pad_clearance is not None:
+            _ocfg.same_net_pad_clearance = args.same_net_pad_clearance
+        else:
+            try:
+                from protected_nets import read_snpc_for_pcb_data as _rs
+                _ocfg.same_net_pad_clearance = _rs(None, args.input_file)
+            except Exception:                                  # noqa: BLE001
+                pass
         _orc = oracle_reconnect(args.output_file, net_names, _ocfg,
                                 track_via_clearance=args.track_via_clearance,
                                 hole_to_hole_clearance=args.hole_to_hole_clearance,

@@ -2742,6 +2742,11 @@ def neck_wide_segments_grazing_pads(results, pcb_data, config) -> int:
     for r in results:
         for seg in r.get('new_segments', []):
             default_w = config.get_track_width(seg.layer)
+            # never below the net's own width rule (.kicad_dru track_width
+            # min): KiCad grades the neck against it
+            _tf = getattr(config, 'track_floor', None)
+            if _tf is not None:
+                default_w = _tf(seg.net_id, seg.layer, default_w)
             if seg.width <= default_w + 1e-9:
                 continue
             own = _own(seg.net_id)

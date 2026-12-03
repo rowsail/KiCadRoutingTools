@@ -712,6 +712,7 @@ class DesignRules:
                         if getattr(n, 'name', None)}
         dr.groups = _groups_by_ref(pcb_data)
         if path:
+            path = project_source_for(path)
             dr._load_project_file(os.path.splitext(path)[0] + '.kicad_pro', path)
             dru = os.path.splitext(path)[0] + '.kicad_dru'
             if os.path.isfile(dru):
@@ -1106,6 +1107,147 @@ class DesignRules:
             'fab_floor': dict(sorted(self.fab_floor.items())),
             'cli': dict(sorted(self.cli.items())),
         }
+
+
+# Output board -> the input board whose .kicad_pro/.kicad_dru describe it,
+# for the window in which the output's own project files do not exist yet.
+_PROJECT_ALIAS: Dict[str, str] = {}
+
+
+def alias_project_source(board_path: str, source_board_path: str) -> None:
+    """Let ``board_path`` resolve its rules from ``source_board_path``'s
+    project files until its own exist. route.py's in-run plane finalize and
+    reconciliation work on the OUTPUT board before fix_project_for_output has
+    copied the .kicad_pro/.kicad_dru beside it, so every engine they call
+    would otherwise load an empty rule table and route blind to the board's
+    custom rules (measured: plane-repair GND taps 0.34 mm from an HV track
+    whose rule is 1.0 mm)."""
+    if board_path and source_board_path:
+        _PROJECT_ALIAS[os.path.abspath(board_path)] = os.path.abspath(source_board_path)
+
+
+def project_source_for(board_path: str) -> str:
+    """``board_path``, or its registered source while ``board_path`` lacks a
+    project file (.kicad_pro or .kicad_dru) that the source has."""
+    src = _PROJECT_ALIAS.get(os.path.abspath(board_path))
+    if not src:
+        return board_path
+    stem, sstem = os.path.splitext(board_path)[0], os.path.splitext(src)[0]
+    from copy_board import SIBLING_EXTS        # #711: the one list
+    # the rules live in the .kicad_dru and the classes in the .kicad_pro
+    for ext in (e for e in SIBLING_EXTS if e.endswith(('_dru', '_pro'))):
+        if os.path.isfile(sstem + ext) and not os.path.isfile(stem + ext):
+            return src
+    return board_path
+
+
+# A condition that names a NET (not a net class) cannot be grouped by class.
+_NET_TERM = re.compile(r'\.\s*(?:netname|net)\b', re.IGNORECASE)
+# Item types the routed side draws, and the item types it must clear.
+_ROUTED_TYPES = ('track', 'via')
+_OBSTACLE_TYPES = ('track', 'via', 'pad', 'zone')
+
+
+class PairClearanceMap(dict):
+    """A per-net map derived by rule_pair_clearance_map for ONE routed set.
+    Carries the map it was derived from (``base``), so a sub-run that is
+    handed it re-derives for its own routed set from that base, instead of
+    stacking the parent's set-specific values on top as floors."""
+    base: Dict[int, float] = {}
+
+
+def has_pair_clearance_rules(rules) -> bool:
+    """True when a .kicad_dru clearance rule carries a condition this module
+    evaluates -- the case the netclass map alone gets wrong."""
+    if rules is None:
+        return False
+    return any(not r.unsupported and r.condition is not None
+               and 'clearance' in r.constraints
+               for r in (getattr(rules, 'rules', None) or []))
+
+
+def rule_pair_clearance_map(rules, pcb_data, routed_ids, base_map=None,
+                            layers=None, ceiling=None):
+    """Per-net obstacle clearances for one routing call, from the full rule
+    table, or None when the board has no conditioned clearance rules.
+
+    The router prices each obstacle net with ONE clearance (max of the routed
+    floor and that net's map value). The netclass map gives each net its own
+    class value, which cannot express a ``.kicad_dru`` rule on a class PAIR or
+    on an item TYPE: on an HV board with "HV to any pad 2.0 mm", "MV to any pad
+    1.2 mm" and "HV to MV 0.8 mm" rules, a BIAS-class track was routed 0.63 mm
+    from a GND pad that needs 1.0 mm, and 1.19 mm from an MV pad that needs
+    1.2 mm, with every rule parsed and none consumed.
+
+    For every net n the value is the WORST requirement between any routed net
+    r and n: max over routed item types (track, via), obstacle item types
+    (track, via, pad, zone), the routed copper layers and both A/B orders of
+    ``resolve('clearance', r, n)``. That is exact per pair of nets and errs
+    only towards over-blocking (a track that could sit at the masked-copper
+    value is held at the pad value), so a route made against it grades clean.
+    Routed nets get the same treatment against the routed set (themselves
+    included), which is their netclass value when the set is one class.
+
+    ``base_map`` values are kept as FLOORS unless they equal the net's own
+    netclass clearance (the auto-read class map, which the rules supersede);
+    a value from ``--net-clearances`` is an operator floor. ``ceiling`` caps
+    the result (the #439 --clearance-ceiling semantics)."""
+    if not has_pair_clearance_rules(rules):
+        return None
+    routed = sorted({int(r) for r in (routed_ids or []) if r is not None})
+    if not routed:
+        return None
+    net_ids = sorted({0} | {int(n) for n in pcb_data.nets})
+    lays = [l for l in (layers or rules.copper_layers or []) if str(l).endswith('.Cu')]
+    lays = lays or [None]
+    by_name = any(_NET_TERM.search(r.condition_src or '') for r in rules.rules
+                  if not r.unsupported and 'clearance' in r.constraints)
+
+    def sig(nid):
+        if by_name:
+            return ('net', nid)
+        return (rules.effective_class(nid), rules.memberships.get(nid, frozenset()))
+
+    memo: Dict[tuple, float] = {}
+
+    def pair(r, n):
+        key = (sig(r), sig(n))
+        v = memo.get(key)
+        if v is not None:
+            return v
+        v = 0.0
+        for rt in _ROUTED_TYPES:
+            for ot in _OBSTACLE_TYPES:
+                for lay in lays:
+                    a = rules.item_for_net(r, rt, lay)
+                    b = rules.item_for_net(n, ot, lay)
+                    for x, y in ((a, b), (b, a)):
+                        c = rules.resolve('clearance', x, y, lay)
+                        if c.min is not None and c.min > v:
+                            v = c.min
+        memo[key] = v
+        return v
+
+    routed_sigs = {}
+    for r in routed:
+        routed_sigs.setdefault(sig(r), r)
+    if isinstance(base_map, PairClearanceMap):
+        base_map = base_map.base
+    base = dict(base_map or {})
+    out = PairClearanceMap()
+    out.base = base
+    for n in net_ids:
+        v = max(pair(r, n) for r in routed_sigs.values())
+        b = base.get(n)
+        if b:
+            cls = rules.class_value(n, 'clearance')
+            if cls is None or abs(b - cls) > 1e-9:
+                v = max(v, float(b))
+        if ceiling is not None:
+            v = min(v, float(ceiling))
+        if v > 0:
+            out[n] = round(v, 6)
+    return out
 
 
 def override_clearance(base, board_min_clearance, *pads):
